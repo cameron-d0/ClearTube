@@ -1,0 +1,675 @@
+diff -ruN a/ClearTube/Account.swift b/ClearTube/Account.swift
+--- a/ClearTube/Account.swift
++++ b/ClearTube/Account.swift
+@@ -60,6 +60,8 @@
+     }
+ 
+     func signOut() {
++        signOutGen &+= 1          // fix84: a refresh still in flight must not store its token
++        refreshTask = nil
+         waitTask?.cancel()
+         Keychain.delete()
+         saved = nil
+@@ -99,20 +101,57 @@
+     }
+ 
+     /// A fresh access token for YouTube requests, refreshed when it runs out.
+-    func accessToken() async throws -> String {
++    /// fix82: the caller's file and line go in the log (no token text), so a
++    /// refresh that lands in the middle of a press shows who asked and how long it took.
++    func accessToken(caller: String = #fileID, line: Int = #line) async throws -> String {
+         if let a = access, a.until > Date() { return a.token }
+         guard let s = saved else { throw TVAuth.Failure.notSignedIn }
++        let why = "\((caller as NSString).lastPathComponent):\(line)"
++        if let shared = refreshTask {
++            AutoTest.log("account: token refresh (\(why)) joins the one in flight")
++            return try await shared.value
++        }
++        let task = Task { try await self.refresh(s, why: why) }
++        refreshTask = task
++        return try await task.value
++    }
++
++    /// fix83: one refresh at a time. A caller that finds the token expired while a
++    /// refresh is in flight waits for that one instead of sending its own. The refresh
++    /// is its own Task, so a caller that is cancelled doesn't cancel it for the others.
++    /// Cleared on success and failure, so the next call after a failure tries again.
++    private var refreshTask: Task<String, Error>?
++    /// fix84: bumped by signOut. A refresh that started before a sign-out stores nothing.
++    private var signOutGen = 0
++
++    private func refresh(_ s: Saved, why: String) async throws -> String {
++        let gen = signOutGen
++        defer { if gen == signOutGen { refreshTask = nil } }   // fix84: never clear a newer one
++        let began = Date()
++        func ms() -> Int { Int(Date().timeIntervalSince(began) * 1000) }
+         do {
+             let (token, expires) = try await TVAuth.refresh(s.refresh, clientID: s.clientID, secret: s.secret)
++            guard gen == signOutGen else {
++                AutoTest.log("account: token refresh (\(why)) done in \(ms()) ms after sign-out, discarded")
++                throw TVAuth.Failure.notSignedIn
++            }
+             access = (token, Date().addingTimeInterval(expires - 60))
++            AutoTest.log("account: token refresh (\(why)) in \(ms()) ms, valid \(Int(expires)) s")
+             return token
+         } catch TVAuth.Failure.revoked {
++            AutoTest.log("account: token refresh (\(why)) failed in \(ms()) ms: revoked")
++            // fix84: already signed out (and maybe signed in again) while it ran: leave
++            // the new state and its notice alone.
++            guard gen == signOutGen else { throw TVAuth.Failure.notSignedIn }
+             // gap10: say so where you'll see it. Status stays .signedOut, so the
+             // sign-in screen starts a fresh code at once when you choose Sign in again.
+             AutoTest.log("account: YouTube ended the sign-in (invalid_grant), signed out")
+             signOut()
+             setNotice("YouTube ended your sign-in on this Apple TV, so your home feed, subscriptions and Library aren't showing. This happens if you signed out of all devices, changed your password or removed ClearTube's access.")
+             throw TVAuth.Failure.revoked
++        } catch {
++            AutoTest.log("account: token refresh (\(why)) failed in \(ms()) ms: \(error is CancellationError ? "cancelled" : "error")")
++            throw error
+         }
+     }
+ }
+diff -ruN a/ClearTube/AccountScreens.swift b/ClearTube/AccountScreens.swift
+--- a/ClearTube/AccountScreens.swift
++++ b/ClearTube/AccountScreens.swift
+@@ -217,7 +217,7 @@
+     /// gap4: run an automatic load when Pace allows it. A held load used to be dropped
+     /// until its tile or sentinel left the screen and came back, which a short page or a
+     /// still-visible row end never does, so scrolling stopped for good. Now it waits out
+-    /// Pace's gap (3 s; 180 s in -mute test runs, so test spacing holds) and goes then.
++    /// Pace's gap (3 s; 200 s in -mute test runs, so test spacing holds) and goes then.
+     private func whenAllowed(_ what: String, _ work: @escaping @MainActor () async -> Void) {
+         guard waitingTasks[what] == nil else { return }
+         let token = UUID()
+diff -ruN a/ClearTube/AutoTest.swift b/ClearTube/AutoTest.swift
+--- a/ClearTube/AutoTest.swift
++++ b/ClearTube/AutoTest.swift
+@@ -102,9 +102,14 @@
+ 
+     @MainActor
+     static func run(playback: Playback, library: Library, twitch: (String) -> Void) async {
++        FreezeProbe.start()   // fix78 probe, test only (flags listed in FreezeProbe.swift)
+         if let id = value("-probeplayer") { await PlayerProbe.run(id) }   // gap7 probe, test only
+         if let id = value("-probelive") { await PlayerProbe.live(id) }   // gapV probe, test only
+         if ProcessInfo.processInfo.arguments.contains("-probeguide") { await GuideProbe.run() }   // L4 probe, test only
++        if ProcessInfo.processInfo.arguments.contains("-probesearch") {   // search-order probe, test only
++            let q = value("-probesearch").flatMap { $0.hasPrefix("-") ? nil : $0 } ?? "lofi"
++            await SearchProbe.run(query: q)
++        }
+         if let q = value("-autosearch") {
+             log("search start: \(q)")
+             do {
+diff -ruN a/ClearTube/Components.swift b/ClearTube/Components.swift
+--- a/ClearTube/Components.swift
++++ b/ClearTube/Components.swift
+@@ -76,7 +76,7 @@
+         .frame(width: width, alignment: .leading)
+         .onChange(of: focused) { _, now in
+             if now { AutoTest.trace("focus on card \(video.id)") }
+-            if now { showBackdrop(video) }
++            if now, !FreezeProbe.noBackdrop { showBackdrop(video) }   // fix78 -nobackdrop
+             if now { AutoTest.trace("backdrop set for \(video.id)") }
+             if now { Prefetch.earlyYtcfg(video.id) }   // fix70 -earlyytcfg
+         }
+@@ -86,7 +86,7 @@
+         }
+         .task(id: focused) {
+             // Resting on a video for a moment starts getting it ready.
+-            guard focused else { return }
++            guard focused, !FreezeProbe.noRest else { return }   // fix78 -norest
+             AutoTest.trace("rest started on \(video.id)")
+             try? await Task.sleep(nanoseconds: Prefetch.rest)
+             guard !Task.isCancelled else { return }
+@@ -109,6 +109,7 @@
+ /// list's other Shorts after them; everything else in the video player.
+ @MainActor
+ func pressVideo(_ v: VideoItem, in list: [VideoItem]) {
++    if MenuState.ownMenu, MenuState.shared.consumePress(v.id) { return }   // fix79: the release of a long press
+     UpNext.clear()   // gap9: not from a playlist page
+     if v.isShort == true {
+         Playback.shared?.playShorts(list.filter { $0.isShort == true }, from: v)
+@@ -148,6 +149,26 @@
+     }
+ }
+ 
++/// fix78 -gridrows: the same cards as VideoGrid, as lazy rows of 3 (HStack) instead of a
++/// LazyVGrid, to test whether the grid container is what costs the first focus move.
++struct VideoRows: View {
++    let videos: [VideoItem]
++
++    var body: some View {
++        LazyVStack(alignment: .leading, spacing: 56) {
++            ForEach(Array(stride(from: 0, to: videos.count, by: 3)), id: \.self) { start in
++                HStack(alignment: .top, spacing: VideoCard.gap) {
++                    ForEach(videos[start..<min(start + 3, videos.count)]) { v in
++                        Button { pressVideo(v, in: videos) } label: { VideoCard(video: v) }
++                            .buttonStyle(.tvCard)
++                            .videoMenu(v)   // gap6
++                    }
++                }
++            }
++        }
++    }
++}
++
+ /// A grid of videos for search results and channel pages.
+ struct VideoGrid: View {
+     let videos: [VideoItem]
+diff -ruN a/ClearTube/FreezeProbe.swift b/ClearTube/FreezeProbe.swift
+--- a/ClearTube/FreezeProbe.swift
++++ b/ClearTube/FreezeProbe.swift
+@@ -0,0 +1,56 @@
++import Foundation
++#if canImport(UIKit)
++import UIKit
++#endif
++
++/// fix78 probe (test only): the 1.2 to 2.2 s main-thread block on the first focus move from
++/// search results' Shorts row into the Videos grid (4a, 4b). Each flag removes one suspect, so
++/// runs with and without it show which one costs the time. With no flag, nothing changes.
++///   -focuslog    one line per focus move: the focused item's class, the class it left, and
++///                whether this class takes focus for the first time this launch (a first-time
++///                class is where the Swift runtime's protocol-conformance scan happens).
++///   -nomenu      cards without the long-press menu (.contextMenu): suspect H1.
++///   -gridrows    the Videos grid drawn as lazy rows of 3 instead of a LazyVGrid: suspect H2.
++///   -nobackdrop  focus doesn't change the page backdrop: suspect H3.
++///   -norest      resting on a card doesn't start getting it ready: suspect H4.
++enum FreezeProbe {
++    private static let args = CommandLine.arguments
++    static let noMenu = args.contains("-nomenu")
++    static let gridRows = args.contains("-gridrows")
++    /// fix78b -gridshelves: the Videos grid as VideoShelf rows of 3, so its cards are the very
++    /// same view type as the Shorts row's (H2: a new container class on the first focus).
++    static let gridShelves = args.contains("-gridshelves")
++    static let noBackdrop = args.contains("-nobackdrop")
++    static let noRest = args.contains("-norest")
++    static let focusLog = args.contains("-focuslog")
++
++    @MainActor private static var started = false
++    @MainActor private static var seen: Set<String> = []
++
++    /// Logs the flags in use, and starts the focus log. Called once from AutoTest.run.
++    @MainActor static func start() {
++        guard !started else { return }
++        started = true
++        let on = [("-nomenu", noMenu), ("-gridrows", gridRows), ("-gridshelves", gridShelves), ("-nobackdrop", noBackdrop), ("-norest", noRest), ("-focuslog", focusLog)]
++            .filter(\.1).map(\.0)
++        if !on.isEmpty { AutoTest.log("freezeprobe: \(on.joined(separator: " "))") }
++        guard focusLog else { return }
++        #if canImport(UIKit)
++        NotificationCenter.default.addObserver(forName: UIFocusSystem.didUpdateNotification, object: nil, queue: .main) { note in
++            MainActor.assumeIsolated {   // queue .main: posted on the main thread
++                let context = note.userInfo?[UIFocusSystem.focusUpdateContextUserInfoKey] as? UIFocusUpdateContext
++                let next = context?.nextFocusedItem.map { String(describing: type(of: $0)) } ?? "none"
++                let previous = context?.previouslyFocusedItem.map { String(describing: type(of: $0)) } ?? "none"
++                let first = seen.insert(next).inserted
++                AutoTest.log("focuslog: \(first ? "FIRST " : "")\(short(next)) <- \(short(previous)) at \(AutoTest.wall())")
++            }
++        }
++        #endif
++    }
++
++    /// SwiftUI's generic class names can be thousands of characters: keep the head and tail.
++    nonisolated static func short(_ name: String) -> String {
++        guard name.count > 160 else { return name }
++        return String(name.prefix(110)) + "…" + String(name.suffix(40)) + " [\(name.count) chars]"
++    }
++}
+diff -ruN a/ClearTube/Library.swift b/ClearTube/Library.swift
+--- a/ClearTube/Library.swift
++++ b/ClearTube/Library.swift
+@@ -64,7 +64,18 @@
+ 
+     func resumePoint(for id: String) -> Double {
+         guard let p = progress[id], p.duration <= 0 || p.seconds < p.duration * 0.95 else { return 0 }
+-        return max(0, p.seconds - 3)   // a few seconds of context on resume
++        return max(0, p.seconds - Self.resumeContext(savedAt: p.updated))
++    }
++
++    /// gapRS: seconds of context before the saved point. YouTube resumes exactly after a short
++    /// stop and goes back "a few seconds" after an hour or more (Cord Cutters News, 4 Nov 2023;
++    /// no TV-specific source found). The point's save time is Progress.updated, set on every
++    /// record(). No time (or one in the future by more than a minute, a clock change): the
++    /// old 3 s. Offline tests: tests/resume.
++    static func resumeContext(savedAt: Date?, now: Date = Date()) -> Double {
++        guard let savedAt else { return 3 }
++        let age = now.timeIntervalSince(savedAt)
++        return (-60..<3600).contains(age) ? 0 : 3
+     }
+ 
+     func record(_ video: VideoItem, seconds: Double, duration: Double) {
+diff -ruN a/ClearTube/Pace.swift b/ClearTube/Pace.swift
+--- a/ClearTube/Pace.swift
++++ b/ClearTube/Pace.swift
+@@ -2,10 +2,13 @@
+ 
+ /// Keeps ClearTube's own background requests to YouTube (rows loading ahead,
+ /// videos getting ready while you rest on them) at a human pace.
+-/// In silent test runs (-mute) nothing automatic is asked within 3 minutes of
++/// In silent test runs (-mute) nothing automatic is asked within 200 s (3:20) of
+ /// the last request, so tests keep the agreed spacing; presses always go through.
+ enum Pace {
+     static let testRun = CommandLine.arguments.contains("-mute")
++    /// fix87: the test spacing in -mute runs, the same 3:20 the Mac runs keep between
++    /// YouTube requests (was 180 s). Normal use never sees it.
++    static let testSpacing: TimeInterval = 200
+     // Only touched from the main thread (views, presses).
+     nonisolated(unsafe) private static var last = Date.distantPast
+ 
+@@ -46,7 +49,7 @@
+ 
+     /// Seconds until an automatic request may go (test spacing in -mute runs).
+     static func waitLeft(gap: TimeInterval = 3) -> TimeInterval {
+-        max(0, (testRun ? 180 : gap) - Date().timeIntervalSince(last))
++        max(0, (testRun ? testSpacing : gap) - Date().timeIntervalSince(last))
+     }
+ 
+     /// Whether an automatic request may go now; records it if so.
+@@ -55,7 +58,7 @@
+     static func allowAutomatic(_ what: String, gap: TimeInterval = 3, inTests: Bool = false, visible: Bool = false) -> Bool {
+         guard appActive else { AutoTest.log("pace: held \(what) while inactive"); return false }
+         guard visible || Date() >= holdUntil else { AutoTest.log("pace: held \(what) after a pause"); return false }
+-        let needed = testRun && !inTests ? 180 : gap
++        let needed = testRun && !inTests ? testSpacing : gap
+         guard Date().timeIntervalSince(last) >= needed else {
+             AutoTest.log("pace: held back \(what)")
+             return false
+@@ -65,7 +68,7 @@
+     }
+ 
+     /// fix62: on the main thread, like every other use of Pace.last. Waits until an
+-    /// automatic request may go (3 s gap; 180 s in -mute
++    /// automatic request may go (3 s gap; 200 s in -mute
+     /// runs), then records it, as allowAutomatic does. Cancelled with its task (the
+     /// screen going away). False if cancelled or still held after `limit` seconds.
+     @MainActor static func waitForTurn(_ what: String, limit: TimeInterval = 240) async -> Bool {
+diff -ruN a/ClearTube/PlayerModel.swift b/ClearTube/PlayerModel.swift
+--- a/ClearTube/PlayerModel.swift
++++ b/ClearTube/PlayerModel.swift
+@@ -689,8 +689,15 @@
+     }
+ 
+     /// Control, after the timed part: what the TV source would have held this
+-    /// video for. Its links are never touched.
++    /// video for. Its links are never touched. Paced (fix76).
+     private func controlAfterFirstFrame() {
++        // fix86 DRAFT: -nocontrol (test only) leaves the control out, so in an autoplay run
++        // the Up next request is the only one waiting for Pace's turn after the press.
++        if CommandLine.arguments.contains("-nocontrol"), controlYT != nil {
++            controlYT = nil
++            note("control: skipped (-nocontrol)")
++            return
++        }
+         guard Pace.testRun, let yt = controlYT else { return }
+         controlYT = nil
+         if let altTask {   // already asked the TV source: no second request
+@@ -700,7 +707,15 @@
+             }
+             return
+         }
+-        Task { [weak self] in
++        // fix76: the control is a request like any other, so it waits for its turn
++        // (200 s after the last one in -mute runs) instead of going out seconds after
++        // the card's lookup. If the run ends first, it is simply never sent.
++        Task { @MainActor [weak self] in
++            guard await Pace.waitForTurn("control: tv_samsung hold") else {
++                self?.note("control: tv_samsung hold not asked (held by pace)")
++                return
++            }
++            guard self != nil else { return }
+             let hold = (try? await yt.controlHold()) ?? -1
+             self?.note("control: tv_samsung hold \(hold < 0 ? "unknown" : "\(Int(hold)) s")")
+         }
+diff -ruN a/ClearTube/Prefetch.swift b/ClearTube/Prefetch.swift
+--- a/ClearTube/Prefetch.swift
++++ b/ClearTube/Prefetch.swift
+@@ -19,7 +19,7 @@
+ /// Switches for measuring each step against the old behaviour:
+ ///   -slowprefetch  the old pacing (3 s rest, one per 30 s, 20 an hour)
+ ///   -noprepare     look up only; don't build or buffer the player ahead
+-///   -testprefetch  allow early lookups in -mute test runs (otherwise held to 180 s)
++///   -testprefetch  allow early lookups in -mute test runs (otherwise held to 200 s)
+ /// The newest prepared player, kept on a hidden full-size video layer (DeckLayer
+ /// at the root) so its picture pipeline is warm before the press: unattached, it
+ /// played 1.6 s before the first frame showed (S1, btPJPFnesV4). One at a time.
+@@ -276,7 +276,7 @@
+         played[videoID].map { Date().timeIntervalSince($0) < 3600 } ?? false
+     }
+ 
+-    /// `focused`: you're resting on its card (only that kind may skip the 180 s test hold).
++    /// `focused`: you're resting on its card (only that kind may skip the 200 s test hold).
+     static func warm(_ videoID: String, focused: Bool = false) {
+         AutoTest.trace("Prefetch.warm enter \(videoID)")
+         defer { AutoTest.trace("Prefetch.warm exit \(videoID)") }
+@@ -373,7 +373,9 @@
+     static let earlyYtcfgOn = args.contains("-earlyytcfg") && args.contains("-keepytcfg")
+     private static var earlyYtcfgDone = false
+     static func earlyYtcfg(_ videoID: String) {
+-        guard earlyYtcfgOn, !earlyYtcfgDone, !stopped, !args.contains("-noytfeed") else { return }
++        // fix77: no longer skipped with -noytfeed (YouTube search tests use -noytfeed too;
++        // the early watch page waits its turn in -mute runs like every other request).
++        guard earlyYtcfgOn, !earlyYtcfgDone, !stopped else { return }
+         earlyYtcfgDone = true
+         YouTube.cacheYtcfg = !args.contains("-noytcfgcache")
+         YouTube.keepYtcfg = true
+diff -ruN a/ClearTube/SearchProbe.swift b/ClearTube/SearchProbe.swift
+--- a/ClearTube/SearchProbe.swift
++++ b/ClearTube/SearchProbe.swift
+@@ -0,0 +1,130 @@
++import Foundation
++
++/// Search-order probe (test only, -probesearch [query]): ONE signed-in TVHTML5 /search
++/// request, to learn the order in which YouTube's TV client lays out search results
++/// (channel, Shorts row, videos, other). Logs only each section's renderer and the kinds
++/// of its items, in reply order; never titles, links or the token. The whole reply is
++/// saved under -dumpfeeds. Does nothing without the flag or when signed out.
++enum SearchProbe {
++    @MainActor static func run(query: String) async {
++        guard let account = Account.shared, account.isSignedIn else {
++            AutoTest.log("search probe: not signed in, nothing sent"); return
++        }
++        guard let token = try? await account.accessToken() else {
++            AutoTest.log("search probe: no access token, nothing sent"); return
++        }
++        guard await Pace.waitForTurn("probe search") else { AutoTest.log("search probe: held by pace, nothing sent"); return }
++        AutoTest.log("search probe: signed-in TVHTML5 /search (one request)")
++        guard let reply = try? await TVAuth.post("https://www.youtube.com/youtubei/v1/search?prettyPrint=false",
++                                                 TVFeed.body(["query": query]), token: token) else {
++            AutoTest.log("search probe: request failed (no answer)"); return
++        }
++        let (status, json) = reply
++        AutoTest.log("search probe: HTTP \(status), top-level keys \(json.keys.sorted().joined(separator: ","))")
++        for line in report(json) { AutoTest.log("search probe: \(line)") }
++
++        if CommandLine.arguments.contains("-dumpfeeds"),
++           let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first,
++           let data = try? JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys]) {
++            let url = dir.appendingPathComponent("search-tv.json")
++            try? data.write(to: url)
++            AutoTest.log("search probe: saved \(url.path)")
++        }
++    }
++
++    // MARK: pure parsing (offline-tested in tests/probe)
++
++    struct Section: Equatable {
++        var renderer: String
++        var kinds: [String]   // one per item, in order: channel, shorts, video, other(<key>)
++    }
++
++    /// The report lines: one per section, then the overall order.
++    static func report(_ json: [String: Any]) -> [String] {
++        let s = sections(json)
++        if s.isEmpty { return ["no sectionListRenderer found (0 sections)"] }
++        var lines = s.enumerated().map { i, sec in "section #\(i + 1) \(sec.renderer): \(runs(sec.kinds))" }
++        lines.append("order: \(order(s).joined(separator: " > "))")
++        return lines
++    }
++
++    /// The first sectionListRenderer's contents (depth-first, arrays in order), one Section each.
++    static func sections(_ json: [String: Any]) -> [Section] {
++        guard let list = first("sectionListRenderer", in: json) as? [String: Any],
++              let contents = list["contents"] as? [[String: Any]] else { return [] }
++        return contents.map { entry in
++            let (key, body) = rendererOf(entry)
++            if let items = itemList(body) {
++                return Section(renderer: key, kinds: items.map(kind))
++            }
++            return Section(renderer: key, kinds: [kind(entry)])
++        }
++    }
++
++    /// Run-length text: "channel x1, shorts x10, video x20".
++    static func runs(_ kinds: [String]) -> String {
++        var out: [(String, Int)] = []
++        for k in kinds { if out.last?.0 == k { out[out.count - 1].1 += 1 } else { out.append((k, 1)) } }
++        return out.isEmpty ? "(no items)" : out.map { "\($0.0) x\($0.1)" }.joined(separator: ", ")
++    }
++
++    /// The kinds in first-seen order across sections, consecutive repeats merged.
++    static func order(_ s: [Section]) -> [String] {
++        var out: [String] = []
++        for k in s.flatMap(\.kinds) where out.last != k { out.append(k) }
++        return out
++    }
++
++    /// One result item: channel, shorts, video, or other(<renderer>).
++    static func kind(_ item: [String: Any]) -> String {
++        let (key, body) = rendererOf(item)
++        let lower = key.lowercased()
++        let text = flat(body)
++        if lower.contains("channel") || text.contains("TILE_CONTENT_TYPE_CHANNEL") { return "channel" }
++        if lower.contains("reel") || lower.contains("short") || text.contains("reelWatchEndpoint")
++            || text.contains("/shorts/") || text.contains("TILE_CONTENT_TYPE_SHORTS") { return "shorts" }
++        if lower.contains("video") || text.contains("watchEndpoint") || text.contains("TILE_CONTENT_TYPE_VIDEO") { return "video" }
++        if text.contains("canonicalBaseUrl") { return "channel" }   // a channel card with no type field
++        return "other(\(key))"
++    }
++
++    // MARK: helpers
++
++    private static func rendererOf(_ d: [String: Any]) -> (String, [String: Any]) {
++        if let k = d.keys.sorted().first(where: { $0.hasSuffix("Renderer") || $0.hasSuffix("ViewModel") }),
++           let b = d[k] as? [String: Any] { return (k, b) }
++        return (d.keys.sorted().first ?? "?", d)
++    }
++
++    /// A section's own item list: its contents/items, or a nested list renderer's (shelf ->
++    /// horizontalListRenderer.items, gridRenderer.items, ...). nil when it holds no list.
++    private static func itemList(_ body: [String: Any], depth: Int = 0) -> [[String: Any]]? {
++        for key in ["contents", "items"] {
++            if let a = body[key] as? [[String: Any]], !a.isEmpty { return a }
++        }
++        guard depth < 3 else { return nil }
++        for key in ["content", "header"] {   // shelfRenderer.content.horizontalListRenderer.items
++            if let inner = body[key] as? [String: Any] {
++                let (_, b) = rendererOf(inner)
++                if let a = itemList(b, depth: depth + 1) { return a }
++            }
++        }
++        return nil
++    }
++
++    private static func first(_ key: String, in node: Any) -> Any? {
++        if let d = node as? [String: Any] {
++            if let hit = d[key] { return hit }
++            for k in d.keys.sorted() { if let hit = first(key, in: d[k]!) { return hit } }
++        } else if let a = node as? [Any] {
++            for v in a { if let hit = first(key, in: v) { return hit } }
++        }
++        return nil
++    }
++
++    private static func flat(_ node: Any) -> String {
++        guard JSONSerialization.isValidJSONObject(node),
++              let d = try? JSONSerialization.data(withJSONObject: node) else { return "" }
++        return String(decoding: d, as: UTF8.self)
++    }
++}
+diff -ruN a/ClearTube/SearchScreen.swift b/ClearTube/SearchScreen.swift
+--- a/ClearTube/SearchScreen.swift
++++ b/ClearTube/SearchScreen.swift
+@@ -56,7 +56,11 @@
+                     if !results.videos.isEmpty {
+                         VStack(alignment: .leading, spacing: 20) {
+                             RowTitle(text: "Videos")
+-                            VideoGrid(videos: results.videos)
++                            if FreezeProbe.gridShelves {   // fix78b -gridshelves
++                                ForEach(Array(stride(from: 0, to: results.videos.count, by: 3)), id: \.self) { start in
++                                    VideoShelf(title: "", videos: Array(results.videos[start..<min(start + 3, results.videos.count)]))
++                                }
++                            } else if FreezeProbe.gridRows { VideoRows(videos: results.videos) } else { VideoGrid(videos: results.videos) }   // fix78 -gridrows
+                         }
+                     }
+                     // gapS v2: its own child of the lazy stack, so it appears only when scrolled to;
+diff -ruN a/ClearTube/ShortsPlayer.swift b/ClearTube/ShortsPlayer.swift
+--- a/ClearTube/ShortsPlayer.swift
++++ b/ClearTube/ShortsPlayer.swift
+@@ -47,6 +47,8 @@
+     private var slots: [Int: Task<Slot?, Never>] = [:]
+     private var loopObserver: NSObjectProtocol?
+     private var frameToken: (AVPlayer, Any)?
++    /// fix85: the shown Short's access-log watcher (quality log, item 8).
++    private var accessObserver: NSObjectProtocol?
+     private var stopped = false
+     /// The Short on screen, for the length check when it goes.
+     private var shownSlot: (id: String, slot: Slot)?
+@@ -92,6 +94,7 @@
+         for id in shownIDs { Prefetch.playerClosed(id) }
+         if let o = loopObserver { NotificationCenter.default.removeObserver(o); loopObserver = nil }
+         if let f = frameToken { f.0.removeTimeObserver(f.1); frameToken = nil }
++        if let o = accessObserver { NotificationCenter.default.removeObserver(o); accessObserver = nil }   // fix85
+         for (_, t) in slots { Task { if let s = await t.value { s.player.replaceCurrentItem(with: nil) } } }
+         slots = [:]
+         AutoTest.log("shorts: closed")
+@@ -138,6 +141,7 @@
+         }
+         watchLoop(slot.player)
+         watchFirstFrame(slot.player, since: asked, after: reason)
++        watchQuality(slot.player, id: items[i].id, since: asked, after: reason)   // fix85
+         slot.player.play()
+         watchStart(slot.player, index: i, since: asked)
+         requestGuard.start(slot.player, label: "shorts") { [weak self, weak player = slot.player] in
+@@ -354,6 +358,37 @@
+         }
+     }
+ 
++    /// fix85 (item 8): what the Short really plays. One line per new access-log entry
++    /// (a variant switch), the same shape as the video player's "youtube: visionhls:
++    /// variant" line, plus one at first movement and one 5 s after the press/swipe.
++    /// Log lines only.
++    private func watchQuality(_ player: AVPlayer, id: String, since asked: Date, after reason: String) {
++        if let o = accessObserver { NotificationCenter.default.removeObserver(o); accessObserver = nil }
++        guard let item = player.currentItem else { return }
++        accessObserver = NotificationCenter.default.addObserver(
++            forName: AVPlayerItem.newAccessLogEntryNotification, object: item, queue: .main) { [weak item] _ in
++            MainActor.assumeIsolated {
++                guard let item else { return }
++                ShortsModel.logQuality(item, id: id, since: asked, what: "variant")
++            }
++        }
++        Task { @MainActor [weak self, weak player] in
++            try? await Task.sleep(nanoseconds: 5_000_000_000)
++            guard let self, let player, self.current === player, let item = player.currentItem else { return }
++            ShortsModel.logQuality(item, id: id, since: asked, what: "at 5 s after the \(reason)")
++        }
++    }
++
++    /// fix85: "shorts: <id> <what> WxH, indicated N kbps, observed N kbps, X s after the
++    /// start, at T s" (start = the press or swipe reaching show()). Sizes come from the item (what is on screen); bitrates from the
++    /// newest access-log entry (0 when AVFoundation has none yet).
++    static func logQuality(_ item: AVPlayerItem, id: String, since asked: Date, what: String) {
++        let s = item.presentationSize
++        let e = item.accessLog()?.events.last
++        let indicated = Int((e?.indicatedBitrate ?? 0) / 1000), observed = Int((e?.observedBitrate ?? 0) / 1000)
++        AutoTest.log("shorts: \(id) \(what) \(Int(s.width))x\(Int(s.height)), indicated \(max(indicated, 0)) kbps, observed \(max(observed, 0)) kbps, \(String(format: "%.1f", Date().timeIntervalSince(asked))) s after the start, at \(String(format: "%.1f", item.currentTime().seconds)) s")
++    }
++
+     private func watchFirstFrame(_ player: AVPlayer, since asked: Date, after reason: String) {
+         if let f = frameToken { f.0.removeTimeObserver(f.1) }
+         let start = player.currentTime().seconds
+@@ -361,6 +396,9 @@
+             MainActor.assumeIsolated {
+                 guard let self, let f = self.frameToken, t.seconds > start + 0.03 else { return }
+                 AutoTest.log("shorts: first frame moving, \(String(format: "%.2f", Date().timeIntervalSince(asked))) s after the \(reason)")
++                if let item = f.0.currentItem, let id = self.shownSlot?.id {   // fix85
++                    ShortsModel.logQuality(item, id: id, since: asked, what: "first moving")
++                }
+                 f.0.removeTimeObserver(f.1)
+                 self.frameToken = nil
+             }
+diff -ruN a/ClearTube/TVDesign.swift b/ClearTube/TVDesign.swift
+--- a/ClearTube/TVDesign.swift
++++ b/ClearTube/TVDesign.swift
+@@ -141,11 +141,25 @@
+     }
+ 
+     @ViewBuilder func body(content: Content) -> some View {
+-        if !hasItems { content } else { menu(content) }
++        if MenuState.ownMenu {
++            // fix79 -ownmenu: no UIKit context menu on every card. The same long-press on every
++            // card (so every card is the same view type), and one menu at the root (MenuHost).
++            content.simultaneousGesture(LongPressGesture(minimumDuration: 0.5).onEnded { _ in
++                if hasItems { MenuState.shared.open(video) }
++            })
++        } else if !hasItems || FreezeProbe.noMenu {   // fix78 -nomenu
++            content
++        } else {
++            menu(content)
++        }
+     }
+ 
+     private func menu(_ content: Content) -> some View {
+-        content.contextMenu {
++        content.contextMenu { Self.items(video) }
++    }
++
++    /// The menu's buttons, for the context menu and for fix79's root menu.
++    @ViewBuilder static func items(_ video: VideoItem) -> some View {
+             if let id = video.channelID, id.hasPrefix("UC") {
+                 Button { Overlays.shared.channel = Channel(id: id, name: video.channel.isEmpty ? "Channel" : video.channel) } label: {
+                     Label("Go to channel", systemImage: "person.crop.square")
+@@ -164,6 +178,41 @@
+                     }
+                 } label: { Label("Save to Watch later", systemImage: "clock") }
+             }
++    }
++}
++
++/// fix79 -ownmenu (A/B): the long-press menu as one root-level dialog instead of a UIKit
++/// context menu on every card. MenuHost shows it; pressVideo skips the press that a long
++/// press ends with, so letting go after the menu opens doesn't also play the video.
++@MainActor
++final class MenuState: ObservableObject {
++    static let shared = MenuState()
++    nonisolated static let ownMenu = CommandLine.arguments.contains("-ownmenu")
++    @Published var video: VideoItem?
++    private var longPressedAt: [String: Date] = [:]
++
++    func open(_ v: VideoItem, now: Date = Date()) {
++        longPressedAt[v.id] = now
++        video = v
++        AutoTest.log("menu: opened for \(v.id) (-ownmenu)")
++    }
++
++    /// True once for the press that ends a long press on the same card (within 10 s, in case
++    /// the button is held long): skip it.
++    func consumePress(_ id: String, now: Date = Date()) -> Bool {
++        longPressedAt = longPressedAt.filter { now.timeIntervalSince($0.value) < 10 }
++        return longPressedAt.removeValue(forKey: id) != nil
++    }
++}
++
++struct MenuHost: ViewModifier {
++    @ObservedObject private var menu = MenuState.shared
++
++    func body(content: Content) -> some View {
++        content.confirmationDialog(menu.video?.title ?? "",
++                                   isPresented: Binding(get: { menu.video != nil }, set: { if !$0 { menu.video = nil } }),
++                                   titleVisibility: .visible, presenting: menu.video) { v in
++            VideoMenu.items(v)
+         }
+     }
+ }
+@@ -289,6 +338,7 @@
+         })   // gap6
+         .background(BackdropView(backdrop: backdrop))
+         .environment(\.showBackdrop, { [backdrop] v in backdrop.video = v })
++        .modifier(MenuHost())   // fix79 -ownmenu (does nothing without the flag)
+         .environment(\.openRailItem, { item in if items.contains(item) { select(item) } })   // L6
+         .preferredColorScheme(.dark)
+     }
+diff -ruN a/Packages/YouTubeKit/Sources/YouTubeKit/YouTube.swift b/Packages/YouTubeKit/Sources/YouTubeKit/YouTube.swift
+--- a/Packages/YouTubeKit/Sources/YouTubeKit/YouTube.swift
++++ b/Packages/YouTubeKit/Sources/YouTubeKit/YouTube.swift
+@@ -112,6 +112,10 @@
+                 // Rate-limited IPs get redirected to a captcha page (google.com/sorry), while the embed page
+                 // still provides the player JS URL and ytcfg
+                 os_log("Watch page blocked, falling back to embed page", log: log, type: .info)
++                // ClearTube fix77: also on stdout, so test logs and the runner's STOP check see it
++                // (a captcha redirect is a bot check, even though the embed page still works).
++                print("youtube: watch page blocked (redirected to \(response.url?.host ?? "?")), falling back to embed page")
++                fflush(stdout)
+                 _watchHTML = try await embedHTML
+             } else {
+                 _watchHTML = String(data: data, encoding: .utf8) ?? ""
